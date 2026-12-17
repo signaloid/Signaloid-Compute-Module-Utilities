@@ -57,6 +57,8 @@ SIGNALOID_SOC_STATUS_INVALID_COMMAND = 3
 BITSTREAM_UNLOCK_KEY = 0x4B4C4E55
 BITSTREAM_UNLOCK_KEY_BYTES = b"UNLK"
 IDENTITY_SIZE = 8
+# identity_2, right after the tag: the board revision.
+BOARD_REVISION_SIZE = 4
 # TRAP_MCAUSE holds this until the core records a trap.
 NO_TRAP_MCAUSE = 0xFFFFFFFF
 
@@ -197,6 +199,40 @@ class CommandTimeout(Exception):
         )
 
 
+class CoreStartFailed(Exception):
+    """Raised when a core-start does not leave the SoC core running.
+
+    Bitstreams with the run-bit fix drop a start that arrives while the
+    stopped core still drains its bus, so ``start_core`` reads CONFIG.rstn
+    back and retries. This is raised when the core started and trapped at
+    once (``trap`` is the new trap), or when no start was taken in time.
+    """
+
+    def __init__(
+        self,
+        attempts: int,
+        seconds: float,
+        trap: Optional[Tuple[int, int, int]] = None,
+    ) -> None:
+        self.attempts = attempts
+        self.seconds = seconds
+        self.trap = trap
+        if trap is not None:
+            mcause, mepc, mtval = trap
+            message = (
+                "the SoC core started but trapped at once: MCAUSE "
+                f"{mcause}, MEPC {mepc:#010x}, MTVAL {mtval:#010x}."
+            )
+        else:
+            message = (
+                f"the SoC core did not start: CONFIG.rstn still reads 0 after "
+                f"{attempts} starts over {seconds:.2f} s. Either the core never "
+                "finished stopping, or the application stops it again at once "
+                "with the same trap as its previous run."
+            )
+        super().__init__(message)
+
+
 class BitstreamUnlockFailed(Exception):
     """Raised when the bitstream section could not be unlocked.
 
@@ -230,6 +266,7 @@ class C0SDBaseInterface:
     # Variant-specific layout. Subclasses MUST override these.
     BITSTREAM_OFFSET: int = 0
     APPLICATION_BINARY_OFFSET: int = 0
+    APPLICATION_BINARY_MAX_SIZE: int = 0
 
     COMMAND_REGISTER_OFFSET: int = 0
     CONFIG_REGISTER_OFFSET: int = 0
@@ -700,6 +737,27 @@ class C0SDBaseInterface:
         """
         return self._read(self.IDENTITY_OFFSET, IDENTITY_SIZE)
 
+    # None when the regmap has no Identity2 (one that predates it).
+    BOARD_REVISION_OFFSET: Optional[int] = None
+
+    def read_board_revision(self) -> Optional[str]:
+        """Read the board revision from identity_2, as the metadata writes it.
+
+        identity_2 holds two ASCII hex digits then two NULs ("03" on a rev3.0
+        board), returned as "3.0". Anything else is None: 0xFF from a
+        bitstream that predates the register, zeros from a gated or settling
+        read. Not guarded by require_soc_stopped, like read_identity_tag.
+        """
+        if self.BOARD_REVISION_OFFSET is None:
+            return None
+        raw = self._read(self.BOARD_REVISION_OFFSET, BOARD_REVISION_SIZE)
+        digits = raw[:2]
+        if raw[2:] != b"\x00\x00" or not all(
+            c in b"0123456789ABCDEFabcdef" for c in digits
+        ):
+            return None
+        return f"{int(digits, 16)}.0"
+
     # CONFIG bit 0 is the RV32RX reset-controller enable: the same bit the
     # `core-start` / `core-stop` configure actions drive.
     CORE_ENABLE_MASK: int = 0x00000001
@@ -748,11 +806,52 @@ class C0SDBaseInterface:
             if verbose:
                 print(f"Applying configure action {action} aborted.")
             return
+        if action == "core-start":
+            self.start_core(verbose=verbose)
+            return
+        self._write_masked(register_offset, value, mask)
+        if verbose:
+            print(f"Applied configure action: {action}")
+
+    def _write_masked(self, register_offset: int, value: int, mask: int) -> None:
         current = struct.unpack("<I", self._read(register_offset, 4))[0]
         updated = (current & ~mask) | (value & mask)
         self._write(register_offset, struct.pack("<I", updated))
-        if verbose:
-            print(f"Applied configure action: {action}")
+
+    # Bitstreams with the run-bit fix drop a core-start that arrives while the
+    # stopped core still drains its bus, and CONFIG.rstn then reads back 0. A
+    # drain can wait out a flash erase (about 0.4 s), so retry for longer.
+    CORE_START_RETRY_S: float = 0.5
+    CORE_START_RETRY_DELAY_S: float = 0.02
+
+    def start_core(self, verbose: bool = False) -> None:
+        """Start the SoC core and confirm that CONFIG.rstn reads back 1.
+
+        Retries a dropped start for up to ``CORE_START_RETRY_S``. Stops at
+        once if the trap registers change, because then the core did start
+        and trapped, and retrying would only restart a failing application.
+
+        Raises:
+            CoreStartFailed: the core trapped at once, or no start was taken.
+        """
+        value, mask, register_offset, _ = self.SUPPORTED_ACTIONS["core-start"]
+        trap_before = self.get_trap_status()
+        started = time.monotonic()
+        attempts = 0
+        while True:
+            self._write_masked(register_offset, value, mask)
+            attempts += 1
+            if self.soc_is_running():
+                if verbose:
+                    retried = f" (after {attempts} attempts)" if attempts > 1 else ""
+                    print(f"Applied configure action: core-start{retried}")
+                return
+            trap = self.get_trap_status()
+            if trap != trap_before:
+                raise CoreStartFailed(attempts, time.monotonic() - started, trap)
+            if time.monotonic() - started >= self.CORE_START_RETRY_S:
+                raise CoreStartFailed(attempts, time.monotonic() - started)
+            time.sleep(self.CORE_START_RETRY_DELAY_S)
 
     def reset_core(self, timeout: float = 1.0, verbose: bool = False) -> None:
         """Stop the core, wait, then start it again."""
@@ -922,9 +1021,13 @@ class C0microSDPlusInterface(SDConfigRegisterMixin, C0SDBaseInterface):
 
         self.EXPECTED_CAPACITY_BYTES = top.AxilPibDma.BASE_ADDR
         self.IDENTITY_OFFSET = top.DeviceId.Identity0.ADDR
+        self.BOARD_REVISION_OFFSET = getattr(
+            getattr(top.DeviceId, "Identity2", None), "ADDR", None
+        )
 
         self.BITSTREAM_OFFSET = top.SpiFlash.Bitstream.BOTTOM_ENTRY
         self.APPLICATION_BINARY_OFFSET = top.SpiFlash.UserData.BOTTOM_ENTRY
+        self.APPLICATION_BINARY_MAX_SIZE = top.SpiFlash.UserData.SIZE_BYTES
 
         self.COMMAND_REGISTER_OFFSET = csr.Command.ADDR
         self.CONFIG_REGISTER_OFFSET = csr.Config.ADDR
@@ -1109,9 +1212,13 @@ class C0SDInterface(SDConfigRegisterMixin, C0SDBaseInterface):
 
         self.EXPECTED_CAPACITY_BYTES = top.AxilPibDma.BASE_ADDR
         self.IDENTITY_OFFSET = top.DeviceId.Identity0.ADDR
+        self.BOARD_REVISION_OFFSET = getattr(
+            getattr(top.DeviceId, "Identity2", None), "ADDR", None
+        )
 
         self.BITSTREAM_OFFSET = top.SpiFlash.Bitstream.BOTTOM_ENTRY
         self.APPLICATION_BINARY_OFFSET = top.SpiFlash.UserData.BOTTOM_ENTRY
+        self.APPLICATION_BINARY_MAX_SIZE = top.SpiFlash.UserData.SIZE_BYTES
 
         self.COMMAND_REGISTER_OFFSET = csr.Command.ADDR
         self.CONFIG_REGISTER_OFFSET = csr.Config.ADDR

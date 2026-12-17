@@ -104,13 +104,13 @@ shipped modules, so you should not need it.
 
 ### Commands
 
-| Command                                  | What it does                                                                                                         |
-| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `info`                                   | Decode and print bitstream metadata, and verify the bitstream CRC.                                                   |
-| `status`                                 | Print the COMMAND, CONFIG and STATUS registers (plus SD_CONFIG where present).                                       |
-| `flash-application <app_path> [-p SIZE]` | Flash an application binary to the device's user-data flash region (optionally zero-padded to SIZE).                 |
-| `flash-bitstream <bs_path> [-p SIZE]`    | Stop the SoC core, unlock the bitstream region, flash a bitstream, then re-lock it (optionally zero-padded to SIZE). |
-| `configure` / `config <action>`          | Apply a single configuration action (see *Configuration actions* below).                                             |
+| Command                                                         | What it does                                                                                                                                                                                                                                     |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `info`                                                          | Print the board revision, decode and print bitstream metadata, and verify the bitstream CRC.                                                                                                                                                     |
+| `status`                                                        | Print the COMMAND, CONFIG and STATUS registers (plus SD_CONFIG where present).                                                                                                                                                                   |
+| `flash-application <app_path> [-p SIZE]`                        | Flash an application binary to the device's user-data flash region (optionally zero-padded to SIZE). Refuses an application larger than the region (14 MiB on a C0-microSD+ board revision 1.0).                                                 |
+| `flash-bitstream <bs_path> [-p SIZE] [--ignore-board-revision]` | Stop the SoC core, unlock the bitstream region, flash a bitstream, then re-lock it (optionally zero-padded to SIZE). Refuses a bitstream built for another board revision than the one on the device, unless `--ignore-board-revision` is given. |
+| `configure` / `config <action>`                                 | Apply a single configuration action (see *Configuration actions* below).                                                                                                                                                                         |
 
 ### Selecting the compute module (`--variant`)
 The toolkit works with both the C0-microSD+ and the C0-SD. The toolkit resolves which variant a
@@ -132,8 +132,23 @@ The toolkit writes detection messages and warnings to `stderr`, so they do not i
 command output.
 
 ### The `info` command
-`info` prints the device serial number and UUID, decodes and prints the bitstream's embedded metadata 
+`info` prints the board revision, the device serial number and UUID, decodes and prints the bitstream's embedded metadata 
 (compute module type, creation date, bitstream type, metadata-schema version, size, and CRC), and verifies the bitstream CRC.
+
+The board revision comes from the `identity_2` register, which follows the 8-byte device identity
+tag (`"S-C0-01"` on a C0-microSD+, `"S-C0-02"` on a C0-SD) at the identity base: `0x0FFFE008` on a
+C0-microSD+ and `0x1FFFE008` on a C0-SD. It holds two ASCII hex digits then two NULs: `"01"` on
+board revision 1.0 and `"03"` on board revision 3.0. Like the tag, it answers while the SoC core
+runs, so `info` prints it before it checks the core state:
+
+```
+Detected board revision: 3.0
+```
+
+A bitstream that predates the register reads `0xFF` there, and `info` prints
+`Detected board revision: not reported (bitstream predates the board-revision register)`. The
+`read_board_revision()` method of the interface returns the revision in the form the bitstream
+metadata uses (`"1.0"`, `"3.0"`), or `None`.
 
 
 ```
@@ -142,6 +157,58 @@ usage: C0_SD_toolkit.py target_device info [-h] [--raw]
 options:
   -h, --help  show this help message and exit
   --raw       Print the raw JSON metadata object instead of labelled fields.
+```
+
+### The `flash-application` command
+`flash-application` stops the SoC core and writes the application binary to the start of the
+user-data flash region. It refuses, with exit code 65, an application (after any `-p` padding) that
+is larger than the region, and writes nothing. The C0-microSD+ board revision 1.0 has 16 MiB of
+flash, so on it the region holds at most 14 MiB. The toolkit reads the board revision from the
+metadata of the bitstream on the device; a bitstream without a board revision is for board revision
+1.0. If the application is larger than 14 MiB and the bitstream on a C0-microSD+ has no Signaloid
+metadata, the toolkit prints a note and checks the application only against the region. If the toolkit refuses because of the board revision, it
+restarts the SoC core if it was running, and the application on the device starts again from reset.
+
+```
+usage: C0_SD_toolkit.py target_device flash-application [-h] [-p P] app_path
+
+positional arguments:
+  app_path    Path to the application binary to flash
+
+options:
+  -h, --help  show this help message and exit
+  -p P        Pad input file with zeros to target size.
+```
+
+### The `flash-bitstream` command
+`flash-bitstream` stops the SoC core, unlocks the bitstream region, writes the bitstream, and locks
+the region again. Before it asks for confirmation, it compares the board revision in the metadata of
+the bitstream file with that of the bitstream on the device. A bitstream without a board revision is
+for board revision 1.0. If the two differ, the toolkit refuses with exit code 65 and writes nothing,
+because a bitstream for another board revision may leave the module unable to start. Pass
+`--ignore-board-revision` to flash it anyway. If either bitstream has no Signaloid metadata, for
+example a raw `.bit` file or a blank device, the toolkit prints a note and flashes without the
+check.
+
+If the bitstream file has Signaloid metadata, the toolkit stops the SoC core before it asks for
+confirmation, because it must read the bitstream on the device. If it then refuses, or you decline
+the confirmation, it restarts the SoC core if it was running, and the application on the device
+starts again from reset. For a bitstream file without metadata, declining leaves the device
+untouched.
+
+```
+usage: C0_SD_toolkit.py target_device flash-bitstream [-h] [-p P] [--ignore-board-revision]
+                                                      bs_path
+
+positional arguments:
+  bs_path               Path to the bitstream file to flash
+
+options:
+  -h, --help            show this help message and exit
+  -p P                  Pad input file with zeros to target size.
+  --ignore-board-revision
+                        Flash the bitstream even if its board revision differs from that of the
+                        bitstream on the device.
 ```
 
 ### Configuration actions

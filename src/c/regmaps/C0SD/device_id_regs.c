@@ -19,3 +19,11 @@ getDeviceIdIdentity1(
 	uint32_t reg_val = *(volatile uint32_t *)(0x1fffe004);
 	*value= (uint32_t)((reg_val >> 0) & 0xffffffff);
 }
+
+void
+getDeviceIdIdentity2(
+	uint32_t *	value)
+{
+	uint32_t reg_val = *(volatile uint32_t *)(0x1fffe008);
+	*value= (uint32_t)((reg_val >> 0) & 0xffffffff);
+}

@@ -14,3 +14,7 @@ void	getDeviceIdIdentity0(
 void	getDeviceIdIdentity1(
 	uint32_t *	value
 );
+
+void	getDeviceIdIdentity2(
+	uint32_t *	value
+);
