@@ -13,7 +13,7 @@
  */
 #define SpiFlashBitstreamTopEntry (0x1ffffc)
 #define SpiFlashBitstreamBottomEntry (0x0)
-#define SpiFlashUserDataTopEntry (0xfffffc)
+#define SpiFlashUserDataTopEntry (0x7fffffc)
 #define SpiFlashUserDataBottomEntry (0x200000)
 
 /*

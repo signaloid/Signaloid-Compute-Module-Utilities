@@ -31,6 +31,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent / "src" / "python"))
 
 from signaloid_utilities.common import sysexits
+from signaloid_utilities.common.bitstream_prefix import (  # noqa: E402
+    COMMENT_WINDOW_BYTES,
+    NEXUS,
+    read_prefix_json,
+)
 from signaloid_utilities.common.version import package_version
 from signaloid_utilities.c0sd.interface import (
     C0SDBaseInterface,
@@ -58,6 +63,9 @@ BITSTREAM_METADATA_LABELS = [
 # Values shown for known keys that a bitstream does not carry. Bitstreams
 # without board_revision are for board revision 1.0.
 BITSTREAM_METADATA_DEFAULTS = {"board_revision": "1.0"}
+
+# C0-microSD+ board revision 1.0 flash; the regmap region can be larger.
+C0_MICROSD_PLUS_REV1_FLASH_BYTES = 16 * 1024 * 1024
 
 
 class _C0SDToolkitMixin:
@@ -441,9 +449,84 @@ def _exit_for_exception(e: Exception) -> None:
         exit(sysexits.EX_SOFTWARE)
 
 
+def _stop_core(toolkit: C0SDBaseInterface) -> bool:
+    """Stop the SoC core and return whether it was running."""
+    was_running = toolkit.soc_is_running()
+    print("Stopping the Signaloid SoC...")
+    toolkit.apply_configure_action("core-stop", lambda: True)
+    time.sleep(0.5)  # Allow time for the SoC to stop
+    return was_running
+
+
+def _restart_core(toolkit, was_running: bool) -> None:
+    if was_running:
+        print("Restarting the SoC core...")
+        toolkit.apply_configure_action("core-start")
+
+
+def _board_revision(meta: Optional[dict[str, Any]]) -> Optional[str]:
+    """Board revision in bitstream metadata (no key: 1.0), None without."""
+    if meta is None:
+        return None
+    default = BITSTREAM_METADATA_DEFAULTS["board_revision"]
+    return str(meta.get("board_revision", default))
+
+
+def _flash_board_revision(toolkit) -> Optional[str]:
+    """Board revision of the bitstream on the module (core stopped)."""
+    try:
+        return _board_revision(
+            toolkit.read_bitstream_metadata(toolkit.BITSTREAM_OFFSET))
+    except ValueError:
+        return None
+
+
+def _check_rev1_application_size(toolkit, size: int) -> None:
+    """Refuse an application a C0-microSD+ rev1.0 (16 MiB) cannot hold."""
+    limit = (C0_MICROSD_PLUS_REV1_FLASH_BYTES
+             - toolkit.APPLICATION_BINARY_OFFSET)
+    if not isinstance(toolkit, C0microSDPlusInterface) or size <= limit:
+        return
+    revision = _flash_board_revision(toolkit)
+    if revision is None:
+        print("Note: the bitstream on the C0-microSD+ has no Signaloid "
+              "metadata, so the application size was checked only against "
+              "the user-data region.")
+    elif revision == "1.0":
+        raise ValueError(
+            f"The C0-microSD+ is board revision 1.0, which holds an "
+            f"application of at most {limit} bytes, but the application is "
+            f"{size} bytes. Nothing was written.")
+
+
+def _check_bitstream_board_revision(toolkit, image_meta, args) -> None:
+    """Refuse a bitstream for another board revision than the module's."""
+    flash_revision = _flash_board_revision(toolkit)
+    if flash_revision is None:
+        print("Note: the bitstream on the module has no Signaloid metadata; "
+              f"the board revision of {args.bs_path} is not checked.")
+        return
+    image_revision = _board_revision(image_meta)
+    if image_revision == flash_revision:
+        return
+    message = (f"{args.bs_path} is for board revision {image_revision}, but "
+               f"the {toolkit.DISPLAY_NAME} is board revision "
+               f"{flash_revision}.")
+    if not args.ignore_board_revision:
+        raise ValueError(
+            f"{message} The module may not start with it. Nothing was "
+            "written. Pass --ignore-board-revision to flash it anyway.")
+    print(f"Warning: {message} Flashing anyway (--ignore-board-revision).")
+
+
 def handle_info(args):
     try:
         toolkit = _make_toolkit(args)
+        # Like the identity tag, identity_2 answers with the core running.
+        revision = toolkit.read_board_revision()
+        print("Detected board revision: " + (
+            revision or "not reported (bitstream predates the "
+            "board-revision register)"))
 
         # Everything below this point reads the SPI flash or the OTP, both of
         # which the access gate answers with zeros while the core runs.
@@ -489,9 +572,18 @@ def handle_flash_application(args):
     try:
         toolkit = _make_toolkit(args)
         file_data = open_and_pad_file(args.app_path, args.p)
-        print("Stopping the Signaloid SoC...")
-        toolkit.apply_configure_action("core-stop", lambda: True)
-        time.sleep(0.5)  # Allow time for the SoC to stop
+        size = len(file_data)
+        if size > toolkit.APPLICATION_BINARY_MAX_SIZE:
+            raise ValueError(
+                f"The application is {size} bytes, but the user-data region "
+                f"holds at most {toolkit.APPLICATION_BINARY_MAX_SIZE} bytes. "
+                "Nothing was written.")
+        was_running = _stop_core(toolkit)
+        try:
+            _check_rev1_application_size(toolkit, size)
+        except BaseException:
+            _restart_core(toolkit, was_running)
+            raise
         print("Flashing Signaloid SoC application...")
         if not toolkit.flash_and_verify(
             file_data,
@@ -507,11 +599,27 @@ def handle_flash_bitstream(args):
     try:
         toolkit = _make_toolkit(args)
         file_data = open_and_pad_file(args.bs_path, args.p)
-        if not confirm_action():
-            print("Aborting.")
-            exit(sysexits.EX_USAGE)
-        print("Stopping the Signaloid SoC...")
-        toolkit.apply_configure_action("core-stop", lambda: True)
+        try:
+            image_meta = read_prefix_json(
+                file_data[:COMMENT_WINDOW_BYTES], NEXUS)
+        except ValueError:
+            image_meta = None
+        if image_meta is None:
+            print(f"Note: {args.bs_path} has no Signaloid metadata; its "
+                  "board revision is not checked.")
+        # Stop the core before the prompt only to read the on-flash metadata.
+        was_running = image_meta is not None and _stop_core(toolkit)
+        try:
+            if image_meta is not None:
+                _check_bitstream_board_revision(toolkit, image_meta, args)
+            if not confirm_action():
+                print("Aborting.")
+                exit(sysexits.EX_USAGE)
+        except BaseException:
+            _restart_core(toolkit, was_running)
+            raise
+        if image_meta is None:
+            _stop_core(toolkit)
         print("Unlocking the bitstream section...")
         toolkit.unlock_bitstream(lambda: True)
         print("Flashing bitstream...")
@@ -548,16 +656,21 @@ def handle_configuration(args):
 # help epilog so a single `--help` lists every capability of the tool.
 _COMMAND_DESCRIPTIONS: list[tuple[str, str]] = [
     ("info",
-     "Decode and print bitstream metadata, and verify the bitstream CRC."),
+     "Print the board revision, decode and print bitstream metadata, "
+     "and verify the bitstream CRC."),
     ("status",
      "Print the COMMAND, CONFIG and STATUS registers "
      "(plus SD_CONFIG where present)."),
     ("flash-application <app_path> [-p SIZE]",
      "Flash an application binary to the device's user-data flash "
-     "region (optionally zero-padded to SIZE)."),
-    ("flash-bitstream <bs_path> [-p SIZE]",
+     "region (optionally zero-padded to SIZE). Refuses an application "
+     "larger than the region (14 MiB on a C0-microSD+ board revision "
+     "1.0)."),
+    ("flash-bitstream <bs_path> [-p SIZE] [--ignore-board-revision]",
      "Stop the SoC core, unlock the bitstream region, flash a bitstream, "
-     "then re-lock it (optionally zero-padded to SIZE)."),
+     "then re-lock it (optionally zero-padded to SIZE). Refuses a "
+     "bitstream built for another board revision than the one on the "
+     "device, unless --ignore-board-revision is given."),
     ("configure / config <action>",
      "Apply a single configuration action (see 'configure actions' "
      "below)."),
@@ -696,6 +809,12 @@ def create_parser(selected_variant: Optional[str] = None):
         required=False,
         type=str,
         help=("Pad input file with zeros to target size.")
+    )
+    p_flash_bs.add_argument(
+        "--ignore-board-revision",
+        action="store_true",
+        help="Flash the bitstream even if its board revision differs from "
+             "that of the bitstream on the device."
     )
     p_flash_bs.set_defaults(func=handle_flash_bitstream)
 

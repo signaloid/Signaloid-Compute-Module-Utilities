@@ -25,4 +25,4 @@ repository, so a source checkout (an app's Utilities submodule) knows its
 version without package metadata. The internal repository keeps "dev".
 """
 
-__version__ = "2.13.1"
+__version__ = "2.14.0"

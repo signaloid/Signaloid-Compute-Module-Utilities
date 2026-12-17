@@ -17,3 +17,9 @@ unpackDeviceIdIdentity1(
 	uint32_t *	registerValue,
 	uint32_t *	value
 );
+
+void
+unpackDeviceIdIdentity2(
+	uint32_t *	registerValue,
+	uint32_t *	value
+);
